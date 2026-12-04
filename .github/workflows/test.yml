@@ -1,7 +1,88 @@
-name: Node.js CI
+name: CI
 
-# События
+# События, при которых запускается workflow:
+# пуш в main/master и pull request в эти же ветки.
 on:
   push:
     branches: [main, master]
-    
+  pull_request:
+    branches: [main, master]
+
+# Если в ту же ветку запушили снова, пока предыдущий запуск ещё идёт, —
+# старый запуск отменяется (экономит время и минуты CI).
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# Минимальные права автоматического токена GITHUB_TOKEN — только чтение кода.
+permissions:
+  contents: read
+
+# Два независимых job'а. Для каждого GitHub создаёт отдельную чистую
+# виртуальную машину с Ubuntu, и выполняются они параллельно.
+jobs:
+  server:
+    name: Server — тесты
+    runs-on: ubuntu-latest
+    # страховка от зависших шагов: job убьётся через 10 минут
+    timeout-minutes: 10
+    # Все run-команды этого job'а выполняются внутри каталога server/,
+    # потому что package.json лежит там, а не в корне репозитория.
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      # Скачиваем код репозитория на виртуальную машину.
+      - name: Получить код репозитория
+        uses: actions/checkout@v6
+
+      # Устанавливаем Node.js и включаем кеш npm между запусками:
+      # повторные установки зависимостей проходят заметно быстрее.
+      - name: Установить Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: server/package-lock.json
+
+      # npm ci ставит зависимости строго по package-lock.json:
+      # ничего не пересчитывает и падает, если lock-файл рассинхронизирован
+      # с package.json, — для CI это правильнее, чем npm install.
+      - name: Установить зависимости
+        run: npm ci
+
+      # node --test находит и запускает файлы *.test.js (см. server/test/).
+      # Секреты обязательны: config.js бросает ошибку при импорте, если их нет.
+      # PostgreSQL не нужен — тесты проверяют только то, что не ходит в БД.
+      - name: Запустить тесты
+        run: npm test
+        env:
+          JWT_ACCESS_SECRET: ci-access-secret-0123456789abcdefghij
+          JWT_REFRESH_SECRET: ci-refresh-secret-0123456789abcdefghij
+
+  client:
+    name: Client — сборка
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: client
+    steps:
+      - name: Получить код репозитория
+        uses: actions/checkout@v6
+
+      - name: Установить Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: client/package-lock.json
+
+      - name: Установить зависимости
+        run: npm ci
+
+      # Модульных тестов у клиента нет, поэтому smoke-проверка —
+      # production-сборка: vite компилирует весь JSX и резолвит все импорты,
+      # поэтому любая синтаксическая ошибка или битый импорт уронят job.
+      - name: Собрать клиент
+        run: npm run build
